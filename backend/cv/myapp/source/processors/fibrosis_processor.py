@@ -11,7 +11,7 @@ try:
 except Exception:
     django_settings = None
 
-from .mask import load_mask_for_image
+from .mask import crop_to_mask, load_mask_for_image
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +107,8 @@ class FibrosisProcessor:
         if save_overlay:
             overlay_bgr = img_bgr.copy()
             overlay_bgr[~mask_bool] = (255, 255, 255)
-            overlay_bgr[fibrotic_mask_bool] = (0, 255, 0)
+            overlay_bgr[fibrotic_mask_bool] = (0, 0, 0)
+            overlay_bgr, _ = crop_to_mask(overlay_bgr, mask_bool, margin=50)
 
             out_dir = Path(self.output_dir) if self.output_dir else Path(image_path).parent
             overlay_path = str(out_dir / (Path(image_path).stem + overlay_suffix))

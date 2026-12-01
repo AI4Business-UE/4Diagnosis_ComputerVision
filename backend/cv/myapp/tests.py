@@ -715,3 +715,90 @@ class ProcessorsRobustnessTests(SimpleTestCase):
             self.assertFalse(np.any(res_lvl1["mask"][135:145, 135:145]))
             # 100% of blue collagen pixels inside tissue preserved (zero interior erosion!)
             self.assertTrue(np.all(res_lvl1["mask"][40:100, 40:100][blue_interior_expected]))
+
+    def test_fibrosis_crops_overlay_and_matches_overlay_pixel_ratio(self):
+        """Saved fibrosis overlay must be tightly cropped and its highlight pixel ratio must match fibrosis_ratio."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = np.full((300, 300, 3), 255, dtype=np.uint8)
+            img[100:160, 100:130] = (140, 80, 190)   # pink parenchyma (high B in LAB)
+            img[100:160, 130:160] = (230, 160, 50)   # blue collagen (low B in LAB)
+            mask = np.zeros((300, 300), dtype=bool)
+            mask[100:160, 100:160] = True
+
+            img_path = str(Path(tmp) / "sample.tiff")
+            proc = FibrosisProcessor(img_path, threshold=0.4, output_dir=tmp)
+            res = proc.compute_fibrosis_ratio(img_path, mask_bool=mask, img_bgr=img)
+
+            self.assertAlmostEqual(res["fibrosis_ratio"], 0.5, delta=0.01)
+            ov = cv2.imread(res["overlay_path"], cv2.IMREAD_COLOR)
+            self.assertIsNotNone(ov)
+            # Tightly cropped around 60x60 tissue (+50 px margin -> ~160x160, much smaller than 300x300)
+            self.assertLess(ov.shape[0], 200)
+            self.assertLess(ov.shape[1], 200)
+
+            highlighted = (ov[:, :, 0] == 0) & (ov[:, :, 1] == 0) & (ov[:, :, 2] == 0)
+            non_white = ~((ov[:, :, 0] == 255) & (ov[:, :, 1] == 255) & (ov[:, :, 2] == 255))
+            self.assertAlmostEqual(
+                highlighted.sum() / non_white.sum(),
+                res["fibrosis_ratio"],
+                delta=1e-4,
+            )
+
+    def test_processed_image_fibrosis_reads_mrxs_at_reference_M_level(self):
+        """ProcessedImage must read fibrosis pixels from .mrxs level 5 (M) regardless of conversion level."""
+        from PIL import Image as PilImage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "job-xl"
+            job_dir.mkdir()
+            (job_dir / "sample.mrxs").write_bytes(b"fake")
+            tiff_path = job_dir / "sample.tiff"
+            # XL (level 3, ds=8) synthetic TIFF (400x400) + mask
+            cv2.imwrite(str(tiff_path), np.full((400, 400, 3), 255, dtype=np.uint8))
+            mask = np.zeros((400, 400), dtype=np.uint8)
+            mask[80:320, 80:320] = 255
+            cv2.imwrite(str(job_dir / "sample_mask.tiff"), mask)
+
+            meta = SlideMetadata(
+                source="mrxs",
+                source_path="sample.mrxs",
+                calibration=CalibrationData(0.1214, 0.1214, 3, 8.0, 0.9712, 0.9712),
+                scan=ScanInfo([400, 400], [32000, 32000], crop_offset_x=100, crop_offset_y=200),
+                slices=SlicesInfo(
+                    representative_slice_id=0,
+                    items=[SliceItem(0, True, [80, 80, 240, 240], [1440, 2240, 1920, 1920], 240 * 240)],
+                    grouping_enabled=True,
+                    fallback_used=True,
+                ),
+            )
+            meta.save(job_dir / "sample.json")
+
+            read_calls = []
+
+            class DummySlide:
+                level_count = 7
+                level_downsamples = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read_region(self, loc, level, size):
+                    read_calls.append((loc, level, size))
+                    w, h = size
+                    # Left half pink RGB(190,80,140), right half blue RGB(50,160,230)
+                    arr = np.full((h, w, 3), 255, dtype=np.uint8)
+                    arr[:, : w // 2] = (190, 80, 140)
+                    arr[:, w // 2 :] = (50, 160, 230)
+                    return PilImage.fromarray(arr, mode="RGB")
+
+            pi = ProcessedImage(str(tiff_path))
+            with patch("myapp.source.processed_image.openslide.OpenSlide", return_value=DummySlide()):
+                res = pi.calculate_fibrosis_degree(threshold=0.4)
+
+            # Should have read at level 5 (ds=32) with level-0 origin (100*8, 200*8) and size (400*8/32, 400*8/32) = (100, 100)
+            self.assertEqual(read_calls, [((800, 1600), 5, (100, 100))])
+            self.assertAlmostEqual(res["fibrosis_ratio"], 0.5, delta=0.05)
+            self.assertTrue(Path(res["image_path"]).exists())
