@@ -123,23 +123,104 @@ class ProcessedImage:
             return self._fibrosis_one_slice(repr_id, items, threshold)
         return self._fibrosis_all_slices(repr_id, items, threshold)
 
+    def _load_fibrosis_region_from_mrxs(
+        self,
+        bbox_tiff: list[int] | None,
+        mask_bool: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """
+        Read fibrosis input pixels directly from the source .mrxs at the reference M pyramid
+        level (level 5) so S, M, L, and XL presets see identical scanner pyramid smoothing and
+        produce matching fibrosis ratios (instead of diverging due to 3DHISTECH pyramid variance).
+        Returns (img_bgr, mask_at_ref_level), or None to fall back to the converted TIFF.
+        """
+        if mask_bool is None or self.metadata is None:
+            return None
+
+        mrxs_path = next(self.job_dir.glob("*.mrxs"), None)
+        if mrxs_path is None:
+            return None
+
+        presets = getattr(settings, "CONVERSION_LEVEL_PRESETS", {"M": 5})
+        ref_level = int(presets.get("M", 5))
+        cal = self.metadata.calibration
+        scan = self.metadata.scan
+        ds = float(cal.downsample or 0.0)
+        if ds <= 0:
+            return None
+
+        if bbox_tiff is not None:
+            bx, by, bw, bh = bbox_tiff
+            mask_crop = mask_bool[by:by + bh, bx:bx + bw]
+            x0 = int(round((bx + scan.crop_offset_x) * ds))
+            y0 = int(round((by + scan.crop_offset_y) * ds))
+            w0 = int(round(bw * ds))
+            h0 = int(round(bh * ds))
+        else:
+            mask_crop = mask_bool
+            th, tw = mask_bool.shape[:2]
+            x0 = int(round(scan.crop_offset_x * ds))
+            y0 = int(round(scan.crop_offset_y * ds))
+            w0 = int(round(tw * ds))
+            h0 = int(round(th * ds))
+
+        if w0 <= 0 or h0 <= 0 or mask_crop.size == 0:
+            return None
+
+        try:
+            with openslide.OpenSlide(str(mrxs_path)) as slide:
+                fib_lvl = max(0, min(ref_level, slide.level_count - 1))
+                fib_ds = float(slide.level_downsamples[fib_lvl])
+                rw = max(1, int(round(w0 / fib_ds)))
+                rh = max(1, int(round(h0 / fib_ds)))
+                region = slide.read_region((x0, y0), fib_lvl, (rw, rh))
+                try:
+                    rgb = region.convert("RGB")
+                    try:
+                        img_bgr = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
+                    finally:
+                        rgb.close()
+                finally:
+                    region.close()
+        except Exception as e:
+            logger.warning(f"MRXS level-{ref_level} read for fibrosis failed, falling back to TIFF: {e}")
+            return None
+
+        if mask_crop.shape[:2] != (rh, rw):
+            interp = cv2.INTER_AREA if mask_crop.shape[0] > rh else cv2.INTER_LINEAR
+            mask_ref = (
+                cv2.resize(mask_crop.astype(np.uint8) * 255, (rw, rh), interpolation=interp) >= 128
+            )
+        else:
+            mask_ref = mask_crop
+
+        return img_bgr, mask_ref
+
     def _fibrosis_one_slice(self, repr_id, items, threshold):
         bbox = self._repr_bbox()
+        target_path = (
+            self.path
+            if bbox is None
+            else self.job_dir / f"{self.path.stem}_fibrosis_crop.tiff"
+        )
+        mask_bool = load_mask_for_image(str(self.path))
+        mrxs_region = self._load_fibrosis_region_from_mrxs(bbox, mask_bool)
 
-        if bbox is None:
-            processor = FibrosisProcessor(str(self.path), threshold=threshold, output_dir=self.job_dir)
-            return processor.process_image()
+        if mrxs_region is not None:
+            region_bgr, region_mask = mrxs_region
+        elif bbox is not None:
+            region_bgr, region_mask = self._crop_tiff(bbox)
+        else:
+            region_bgr, region_mask = None, mask_bool
 
-        crop, mask_crop = self._crop_tiff(bbox)
-        crop_path = self.job_dir / f"{self.path.stem}_fibrosis_crop.tiff"
-        processor = FibrosisProcessor(str(crop_path), threshold=threshold, output_dir=self.job_dir)
+        processor = FibrosisProcessor(str(target_path), threshold=threshold, output_dir=self.job_dir)
         result = processor.compute_fibrosis_ratio(
-            str(crop_path),
-            mask_bool=mask_crop,
+            str(target_path),
+            mask_bool=region_mask,
             threshold=threshold,
             save_overlay=True,
             overlay_suffix="_fibrosis.tiff",
-            img_bgr=crop,
+            img_bgr=region_bgr,
         )
         return {
             "fibrosis_ratio": result.get("fibrosis_ratio"),
@@ -151,19 +232,26 @@ class ProcessedImage:
         }
 
     def _fibrosis_all_slices(self, repr_id, items, threshold):
-        # Load full TIFF and mask ONCE instead of once per slice
-        img_bgr, mask_bool = self._load_tiff_and_mask()
+        mask_bool = load_mask_for_image(str(self.path))
+        img_bgr = None
         ratios = []
         repr_ratio = None
         repr_result = None
 
         for item in items:
             try:
-                x, y, w, h = item.bbox_tiff
-                crop = img_bgr[y:y + h, x:x + w]
-                mask_crop = mask_bool[y:y + h, x:x + w] if mask_bool is not None else None
                 crop_path = self.job_dir / f"{self.path.stem}_slice{item.slice_id}_crop.tiff"
                 is_repr = (item.slice_id == repr_id)
+                mrxs_region = self._load_fibrosis_region_from_mrxs(item.bbox_tiff, mask_bool)
+                if mrxs_region is not None:
+                    crop, mask_crop = mrxs_region
+                else:
+                    if img_bgr is None:
+                        img_bgr, mask_bool = self._load_tiff_and_mask()
+                    x, y, w, h = item.bbox_tiff
+                    crop = img_bgr[y:y + h, x:x + w]
+                    mask_crop = mask_bool[y:y + h, x:x + w] if mask_bool is not None else None
+
                 processor = FibrosisProcessor(str(crop_path), threshold=threshold, output_dir=self.job_dir)
                 result = processor.compute_fibrosis_ratio(
                     str(crop_path),
